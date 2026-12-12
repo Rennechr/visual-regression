@@ -64,7 +64,7 @@ visual-regression-compare [compare] <actual-dir> --baseline <dir> [--diff <dir>]
   --match <template>                e.g. "{dir}{name}-ref.png" when actual and baseline names differ ({dir}, {name}, {path})
   --layout manifest                 (pixsame, playwright: later; other layouts through a plugin)
   --manifest <path>                 default: <actual-dir>/visual-regression-manifest.compare.json
-  --runner <name> --variant <id> --platform <os>/<browser>  metadata recorded on every entry
+  --runner <name> --target <os>[/<browser>] --variant <id>   what ran the tests, what the screenshots show, the entries' variant
   --report console,ctrf[:<path>],github-summary[:<path>]     default: console   (viewer: later)
   --concurrency <n>                 default: cpu count, for decode and compare only (see Concurrency)
   --config <file>                   visual-regression.config.{ts,mjs,json}, auto-detected
@@ -81,7 +81,7 @@ visual-regression-compare approve --manifest <path> [<name>...|--all|--test <fil
 `approve` is a thin CLI over the manifest package, not a second implementation. It reads the manifests with `readManifest`, combines several with `mergeManifests`, takes the entries to act on from `run.needsHuman` (or `selectEntries` for `<name>...`, `--test` and `--all`), moves each file, and rewrites the entry in its manifest as `approved` (the same change `writer.approve({ actualPath })` makes in memory). It works on any manifest, not only ones this CLI wrote, and it is the same operation the manifest README describes ("Copying `images.actual.path` over `images.baseline.path` approves them"). The GitHub App calls the same functions.
 
 - **Stale baselines.** An entry's `hashes.baseline` is the hash of the baseline the run compared against. Before copying, `approve` hashes the baseline file now on disk; when it differs (the baseline changed since the run, for example another approval merged first), it skips that entry, reports it as stale and exits non-zero, because the reviewer approved a diff against pixels that are no longer the baseline. `--force` overrides. An entry with no recorded baseline hash (`missing-baseline`) is stale only if a baseline file has appeared since. An entry whose `hashes.actual` no longer matches the actual file on disk is skipped the same way.
-- **Several manifests.** `mergeManifests` keeps one entry per screenshot, a later attempt winning. When the manifests have different `projectRoot` values (a monorepo, or CI jobs on different checkouts), each entry keeps resolving its paths against its own manifest's root; `approve` runs from the repository root, uses `repoPaths` and refuses entries whose `unapprovableReason` is set (paths outside the repository, no actual kept), listing them with the merge `warnings`. Two entries that write the same baseline (`collidesWith`) are never approved implicitly: the reviewer must name one.
+- **Several manifests.** `mergeManifests` keeps one entry per screenshot, a later attempt winning. When the manifests lie in different directories (a monorepo, or CI jobs on different checkouts), each entry keeps resolving its paths against the directory of its own manifest file; `approve` refuses entries whose `unapprovableReason` is set (paths outside the repository, no actual kept), listing them with the merge `warnings`. Two entries that write the same baseline (`collidesWith`) are never approved implicitly: the reviewer must name one.
 - **`baselineWritten`.** It records whether the working tree changed, not what the reviewer decided. `approve` writes `status: approved` with `baselineWritten: true` because the baseline file was replaced. An entry skipped as stale or unapprovable is left untouched (`baselineWritten` stays as it was), and `compare --on-missing fail` entries are `false` until something writes them. The files to commit printed by the command are exactly the entries with `baselineWritten: true` that it just wrote.
 
 Exit code, console output and the GitHub job summary reporter make the CLI usable in a workflow with no other tooling:
@@ -129,11 +129,10 @@ const entry = await comparer.compareImage({
   name: 'home page renders',
   actual: pngBuffer,
   test: { filePath: 'e2e/home.spec.ts', titlePath: ['home page', 'renders'] },
-  platform: {
-    osPlatform: process.platform,
+  target: {
     browser: { name: 'chromium', version: '130' },
+    viewport: { width: 1280, height: 720 },
   },
-  viewport: { width: 1280, height: 720 },
 });
 // entry.status, entry.comparison.diffRatio, entry.images.*.path, exactly the manifest entry
 
@@ -148,7 +147,8 @@ The shipped types (`src/types.ts` in the package) are the reference; the shapes 
 
 ```ts
 interface DiffEngine {
-  name: string; // recorded as `extra.visualRegressionCompare.engine`
+  name: string; // recorded as `comparison.engine.name`
+  version?: string; // recorded as `comparison.engine.version`, when known for certain
   colorMetric: 'yiq' | 'resemble' | 'deltaE' | string; // the manifest's `comparison.colorMetric`
   colorThreshold?: number; // the per-pixel tolerance used
   compare(

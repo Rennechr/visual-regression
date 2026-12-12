@@ -1,3 +1,5 @@
+import { rememberManifestDir } from '../location';
+import { readManifestFile } from '../reader';
 import fs from 'fs';
 import path from 'path';
 import { describe, expect, it } from 'vitest';
@@ -43,7 +45,7 @@ const project = async (
       if (file) writePng(path.join(root, file), 10, 10, index * 3 + 1);
     }
   });
-  return { root, manifest: manifest(entries, { projectRoot: root }) };
+  return { root, manifest: rememberManifestDir(manifest(entries), root) };
 };
 
 const resultsOf = (files: AllureResultsFile[]) =>
@@ -379,15 +381,70 @@ describe('toAllureResults', () => {
     ]);
   });
 
-  it('reads the images from the given project root', async () => {
+  it('reads the images from where the manifest was read, or from the given project root', async () => {
     const { root, manifest: run } = await project();
-    const moved = { ...run, projectRoot: '/somewhere/else' };
+    const file = path.join(root, 'manifest.json');
+    fs.writeFileSync(file, JSON.stringify(run));
+    expect(toAllureResults(readManifestFile(file))).toHaveLength(2);
+    // an object that was never a file does not say where its images are
+    const parsed = { ...run };
+    expect(() => toAllureResults(parsed)).toThrow(
+      /was not read from one\. Read it with `readManifestFile` or pass `projectRoot`/,
+    );
+    expect(toAllureResults(parsed, { projectRoot: root })).toHaveLength(2);
     const warnings: string[] = [];
     expect(
-      toAllureResults(moved, { onWarning: (w) => warnings.push(w) }),
+      toAllureResults(parsed, {
+        projectRoot: path.join(root, 'elsewhere'),
+        onWarning: (w) => warnings.push(w),
+      }),
     ).toHaveLength(1);
     expect(warnings).toHaveLength(3);
-    expect(toAllureResults(moved, { projectRoot: root })).toHaveLength(2);
+  });
+
+  it('reads an image above the manifest when the repository reaches that far', async () => {
+    const repo = await tmpDir();
+    const dir = path.join(repo, 'apps', 'web');
+    fs.mkdirSync(dir, { recursive: true });
+    writePng(path.join(repo, 'apps', 'shots', 'home.png'), 10, 10, 1);
+    writePng(path.join(repo, '..', 'outside.png'), 10, 10, 1);
+    const images = (baseline: string) => ({
+      baseline: { path: baseline },
+      actual: { path: null },
+      diff: { path: null },
+    });
+    const entries = [
+      entry({
+        name: 'in',
+        status: 'passed',
+        images: images('../shots/home.png'),
+      }),
+      entry({
+        name: 'out',
+        status: 'passed',
+        images: images('../../../outside.png'),
+      }),
+    ];
+    const warnings: string[] = [];
+    const files = toAllureResults(
+      manifest(entries, { projectDir: 'apps/web' }),
+      {
+        projectRoot: dir,
+        onWarning: (w) => warnings.push(w),
+      },
+    );
+    fs.rmSync(path.join(repo, '..', 'outside.png'));
+    expect(files.filter((f) => f.name.endsWith('.png'))).toHaveLength(1);
+    expect(warnings).toEqual([
+      expect.stringContaining('"../../../outside.png" is not a path inside'),
+    ]);
+    // without `projectDir` nothing above the manifest is read
+    expect(
+      toAllureResults(manifest(entries, { projectDir: undefined }), {
+        projectRoot: dir,
+        onWarning: () => {},
+      }).filter((f) => f.name.endsWith('.png')),
+    ).toHaveLength(0);
   });
 
   it('gives every entry its own files, the same ones on every export', async () => {
@@ -398,12 +455,23 @@ describe('toAllureResults', () => {
     expect(resultsOf(toAllureResults(run)).map((r) => r.uuid)).toEqual(uuids);
   });
 
-  it('writes an entry with no test, no platform and no time', async () => {
+  it('takes the browser, the OS and the viewport from the run when the entry states none', async () => {
     const { manifest: run } = await project([
+      entry({ target: { viewport: { width: 390, height: 844 } } }),
+    ]);
+    const [result] = resultsOf(toAllureResults(run));
+    expect(result.parameters?.slice(0, 3)).toEqual([
+      { name: 'browser', value: 'electron 130', excluded: true },
+      { name: 'os', value: 'linux', excluded: true },
+      { name: 'viewport', value: '390x844', excluded: true },
+    ]);
+  });
+
+  it('writes an entry with no test, no target, no runner and no time', async () => {
+    const { root, manifest: withTarget } = await project([
       entry({
-        test: { filePath: '', titlePath: [], retry: 0 },
-        platform: undefined,
-        viewport: undefined,
+        test: undefined,
+        target: undefined,
         recordedAt: 'not a date',
         comparison: {
           diffRatio: 0.5,
@@ -412,13 +480,13 @@ describe('toAllureResults', () => {
         },
       }),
     ]);
-    const [result] = resultsOf(toAllureResults(run));
+    const run = { ...withTarget, target: undefined, runner: undefined };
+    const [result] = resultsOf(toAllureResults(run, { projectRoot: root }));
     expect(result.fullName).toBe('home_#0');
     expect(result.titlePath).toEqual([]);
     expect(result).not.toHaveProperty('start');
     expect(result).not.toHaveProperty('stop');
     expect(result.labels).toEqual([
-      { name: 'framework', value: 'cypress' },
       { name: 'tag', value: 'visual' },
       { name: ALLURE_STATUS_LABEL, value: 'failed' },
     ]);
@@ -474,7 +542,7 @@ describe('writeAllureResults', () => {
         status,
         comparison,
         variant,
-        titlePath: test.titlePath,
+        titlePath: test?.titlePath,
       })),
     ).toEqual([
       {
@@ -635,7 +703,8 @@ describe('fromAllureResults', () => {
     const run = fromAllureResults({ projectRoot: root, ci: null });
 
     expect(validateManifest(run)).toEqual([]);
-    expect(run.runner).toEqual({ name: 'allure' });
+    // no `framework` label: nothing says what ran the tests
+    expect(run.runner).toBeUndefined();
     expect(
       Object.fromEntries(run.entries.map((e) => [e.name, e.status])),
     ).toEqual({
@@ -786,7 +855,7 @@ describe('fromAllureResults', () => {
     const run = fromAllureResults({ projectRoot: root, ci: null });
 
     expect(
-      run.entries.map((e) => [e.variant, e.test.retry, e.extra?.allure.uuid]),
+      run.entries.map((e) => [e.variant, e.test?.retry, e.extra?.allure.uuid]),
     ).toEqual(
       expect.arrayContaining([
         ['chromium', 1, 'second'],
@@ -905,7 +974,7 @@ describe('fromAllureResults', () => {
 
     expect(validateManifest(run)).toEqual([]);
     // every result is a test of its own: none has a history id or a full name
-    expect(run.entries.map((e) => e.test.titlePath[0]).sort()).toEqual([
+    expect(run.entries.map((e) => e.test?.titlePath[0]).sort()).toEqual([
       'colors',
       'labels object',
       'null label',
@@ -915,13 +984,13 @@ describe('fromAllureResults', () => {
       'steps string',
     ]);
     const entryOf = (title: string) =>
-      must(run.entries.find((e) => e.test.titlePath[0] === title));
+      must(run.entries.find((e) => e.test?.titlePath[0] === title));
     expect(entryOf('number parameter').comparison.diffRatio).toBe(0.5);
     expect(entryOf('number parameter').variant).toBeUndefined();
     expect(entryOf('odd times').duration).toBeUndefined();
     expect(entryOf('odd names')).toMatchObject({
       name: 'odd names',
-      message: '',
+      message: undefined,
     });
     expect(entryOf('colors').message).toBe('red');
   });

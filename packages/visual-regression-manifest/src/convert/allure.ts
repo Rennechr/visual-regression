@@ -4,6 +4,7 @@ import path from 'path';
 import { ManifestBuilder, type ManifestHeaderInput } from '../builder';
 import { MANIFEST_STATUSES } from '../constants';
 import { entryLimits, type ComparisonLimitOptions } from '../limits';
+import { baseDirOf, boundaryDirOf } from '../location';
 import { entryKey } from '../merge';
 import {
   isSafeRelativePath,
@@ -11,6 +12,7 @@ import {
   toProjectRelative,
 } from '../paths';
 import { readPngSize } from '../png';
+import { effectiveTarget } from '../target';
 import type {
   Manifest,
   ManifestEntry,
@@ -98,7 +100,11 @@ export const toAllureStatus = (status: ManifestStatus): AllureStatus =>
   status === 'failed' || status === 'missing-baseline' ? 'failed' : 'passed';
 
 export type ToAllureResultsOptions = {
-  /** Where the manifest's image paths resolve; defaults to the manifest's `projectRoot`. */
+  /**
+   * The directory the manifest's paths resolve against, when that is not the
+   * directory the manifest was read from. Required for a manifest that was
+   * not read from a file.
+   */
   projectRoot?: string;
   /**
    * Called for a file the manifest lists that cannot be read, is not an image
@@ -132,17 +138,25 @@ const epoch = (iso: string) => {
 
 const IMAGE_ROLES = ['baseline', 'actual', 'diff'] as const;
 
-const toAllureParameters = (entry: ManifestEntry): AllureParameter[] => {
-  const { comparison, platform, viewport, variant } = entry;
-  const browser = platform?.browser;
+const toAllureParameters = (
+  entry: ManifestEntry,
+  manifest: Manifest,
+): AllureParameter[] => {
+  const { comparison, variant } = entry;
+  const { browser, os, viewport } = effectiveTarget(entry, manifest) ?? {};
   // only the variant tells two runs of one screenshot apart; the rest describes this run
   const described: [string, string | number | undefined][] = [
     [
       'browser',
       browser && [browser.name, browser.version].filter(Boolean).join(' '),
     ],
-    ['os', platform?.osPlatform || undefined],
-    ['viewport', viewport && `${viewport.width}x${viewport.height}`],
+    ['os', os?.name || undefined],
+    [
+      'viewport',
+      viewport?.width !== undefined && viewport.height !== undefined
+        ? `${viewport.width}x${viewport.height}`
+        : undefined,
+    ],
     ['diffRatio', comparison.diffRatio],
     ['maxDiffRatio', comparison.maxDiffRatio],
     ['colorThreshold', comparison.colorThreshold],
@@ -161,9 +175,12 @@ const toAllureLabels = (
   manifest: Manifest,
 ): AllureLabel[] => {
   // the screenshot is the test here, so its test file and titles are the suites above it
-  const suites = [entry.test.filePath, ...entry.test.titlePath].filter(Boolean);
+  const suites = [
+    entry.test?.filePath,
+    ...(entry.test?.titlePath ?? []),
+  ].filter(Boolean);
   const labels: [string, string | undefined][] = [
-    ['framework', manifest.runner.name],
+    ['framework', manifest.runner?.name],
     ['parentSuite', suites[0]],
     ['suite', suites[1]],
     ['subSuite', suites.slice(2).join(' > ') || undefined],
@@ -185,9 +202,9 @@ const isInside = (root: string, file: string) => {
 };
 
 /** Reads a file of the project; throws when it is not a regular file or a link leads out of the project. */
-const readInProject = (root: string, relative: string) => {
+const readInProject = (root: string, relative: string, boundary: string) => {
   const file = fs.realpathSync(path.join(root, relative));
-  if (!isInside(fs.realpathSync(root), file)) {
+  if (!isInside(fs.realpathSync(boundary), file)) {
     throw new Error('it is a link to a file outside the project');
   }
   if (!fs.statSync(file).isFile()) throw new Error('it is not a file');
@@ -199,7 +216,8 @@ function* allureResultsOf(
   manifest: Manifest,
   opts: ToAllureResultsOptions,
 ): Generator<AllureResultsFile> {
-  const root = opts.projectRoot ?? manifest.projectRoot;
+  const root = baseDirOf(manifest, opts.projectRoot);
+  const boundary = boundaryDirOf(manifest, root);
   const warn =
     opts.onWarning ?? ((message: string) => process.emitWarning(message));
   const seen = new Set<string>();
@@ -213,24 +231,32 @@ function* allureResultsOf(
         );
         return undefined;
       };
-      if (!isSafeRelativePath(relative)) {
-        return leftOut('is not a path inside the project');
+      if (
+        !isSafeRelativePath(relative.replace(/^(\.\.\/)+/, '')) ||
+        !isInside(boundary, path.resolve(root, relative))
+      ) {
+        return leftOut(
+          `is not a path inside the project (${boundary}: the repository of the manifest, or without one the working directory when the manifest is in it)`,
+        );
       }
       if (image && !mimeOf(relative).startsWith('image/')) {
         return leftOut('is not an image');
       }
       try {
-        return readInProject(root, relative);
+        return readInProject(root, relative, boundary);
       } catch (error) {
         return leftOut(`could not be read (${(error as Error).message})`);
       }
     };
 
-    const key = entryKey(entry);
-    let identity = `${key}\u0000${entry.test.retry}`;
+    const key = entryKey(entry, manifest);
+    const filePath = entry.test?.filePath ?? '';
+    const titlePath = entry.test?.titlePath ?? [];
+    const retry = entry.test?.retry ?? 0;
+    let identity = `${key}\u0000${retry}`;
     // two entries of one identity would write one file; keep both
     for (let n = 2; seen.has(identity); n++) {
-      identity = `${key}\u0000${entry.test.retry}\u0000${n}`;
+      identity = `${key}\u0000${retry}\u0000${n}`;
     }
     seen.add(identity);
     const uuid = uuidFrom(sha256(identity));
@@ -318,24 +344,19 @@ function* allureResultsOf(
       uuid,
       historyId: sha256(key).slice(0, 32),
       testCaseId: sha256(
-        [entry.test.filePath, ...entry.test.titlePath, entry.name].join(
-          '\u0000',
-        ),
+        [filePath, ...titlePath, entry.name].join('\u0000'),
       ).slice(0, 32),
       name: entry.name,
-      fullName: [
-        entry.test.filePath,
-        [...entry.test.titlePath, entry.name].join(' '),
-      ]
+      fullName: [filePath, [...titlePath, entry.name].join(' ')]
         .filter(Boolean)
         .join('#'),
-      titlePath: [entry.test.filePath, ...entry.test.titlePath].filter(Boolean),
+      titlePath: [filePath, ...titlePath].filter(Boolean),
       status: toAllureStatus(entry.status),
       statusDetails: entry.message ? { message: entry.message } : {},
       stage: 'finished',
       steps: [],
       attachments,
-      parameters: toAllureParameters(entry),
+      parameters: toAllureParameters(entry, manifest),
       labels: toAllureLabels(entry, manifest),
       links: [],
       start:
@@ -361,10 +382,12 @@ function* allureResultsOf(
  * diff ratio, the limits, the browser and the viewport become parameters, the
  * manifest status a `visualRegression.status` label.
  *
- * The manifest says which files are read: its `projectRoot` and its paths.
- * Only regular files inside the project root are read, and only images for
- * the three image roles, but export a manifest only when you trust where it
- * comes from. Every image is held in memory at once; `writeAllureResults`
+ * The manifest says which files are read: its paths, resolved against the
+ * directory it was read from (or `projectRoot`). Only regular files within
+ * reach of that directory are read (`boundaryDirOf`: the repository it is in,
+ * else the working directory when it is inside it, else the directory
+ * itself), and only images for the three image roles, but export a manifest
+ * only when you trust where it comes from. Every image is held in memory at once; `writeAllureResults`
  * writes a run of any size entry by entry.
  */
 export const toAllureResults = (
@@ -396,7 +419,7 @@ export const writeAllureResults = (
 
 export type FromAllureResultsOptions = Omit<ManifestHeaderInput, 'runner'> &
   ComparisonLimitOptions & {
-    /** Recorded as `runner`; defaults to the `framework` label of the results, else `{ name: 'allure' }`. */
+    /** Recorded as `runner`; defaults to the `framework` label of the results, and to none without one. */
     runner?: ManifestRunner;
     /** The Allure results folder, relative to `projectRoot`; defaults to `allure-results`. */
     resultsDir?: string;
@@ -616,7 +639,7 @@ export const fromAllureResults = ({
   );
   const outside = () =>
     new TypeError(
-      `The images folder ${images} is outside the project root ${header.projectRoot}; a manifest only holds paths inside it. Pass \`imagesDir\``,
+      `The images folder ${images} is outside the project root ${header.projectRoot}. Pass \`imagesDir\``,
     );
   const imagesInProject = toProjectRelative(header.projectRoot, images);
   if (imagesInProject !== '' && !isSafeRelativePath(imagesInProject)) {
@@ -664,13 +687,12 @@ export const fromAllureResults = ({
     // that ran once under another parameter (a second browser) from being dropped
     .sort((a, b) => b.retry - a.retry);
 
+  const framework = last
+    .map(({ result }) => labelOf(result, 'framework'))
+    .find(Boolean);
   const builder = new ManifestBuilder({
     ...header,
-    runner: runner ?? {
-      name:
-        last.map(({ result }) => labelOf(result, 'framework')).find(Boolean) ??
-        'allure',
-    },
+    runner: runner ?? (framework ? { name: framework } : undefined),
   });
 
   for (const { result, retry } of last) {
@@ -750,7 +772,7 @@ export const fromAllureResults = ({
           },
           actualSize ?? baselineSize,
         ),
-        message: result.message,
+        message: result.message || undefined,
         baselineSize,
         actualSize,
         variant: variantOf(result),

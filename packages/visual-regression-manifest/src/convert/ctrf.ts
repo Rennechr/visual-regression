@@ -7,16 +7,20 @@ import {
   MANIFEST_STATUSES,
 } from '../constants';
 import { summarize } from '../summary';
+import { effectiveTarget } from '../target';
 import type {
   Manifest,
   ManifestAttachment,
   ManifestCi,
   ManifestEntry,
   ManifestExtra,
-  ManifestPlatform,
+  ManifestHost,
+  ManifestRunner,
   ManifestStatus,
+  ManifestTarget,
   ManifestTool,
 } from '../types';
+import { specVersionMismatch } from '../version';
 import { inferStatus } from './triples';
 import { isSafeRelativePath, toProjectRelative } from '../paths';
 
@@ -204,20 +208,12 @@ const imageAttachments = (entry: ManifestEntry): CtrfAttachment[] =>
     ];
   });
 
-const toCtrfTest = (entry: ManifestEntry): CtrfTest => {
-  const {
-    name,
-    message,
-    duration,
-    extra,
-    attachments,
-    test,
-    platform,
-    target,
-    ...visual
-  } = entry;
+const toCtrfTest = (entry: ManifestEntry, manifest: Manifest): CtrfTest => {
+  const { name, message, duration, extra, attachments, ...visual } = entry;
+  const { test } = entry;
   const stop = epoch(entry.recordedAt);
-  const browser = platform?.browser;
+  // CTRF's own fields say what a reader of the report sees: the entry's target over the run's
+  const { browser, device } = effectiveTarget(entry, manifest) ?? {};
   return compact({
     name,
     status: toCtrfStatus(entry.status),
@@ -225,19 +221,19 @@ const toCtrfTest = (entry: ManifestEntry): CtrfTest => {
     duration: duration ?? 0,
     type: 'visual',
     // the test is the immediate parent of its screenshots
-    suite: test.titlePath.length > 0 ? test.titlePath : undefined,
-    filePath: test.filePath || undefined,
+    suite: test && test.titlePath.length > 0 ? test.titlePath : undefined,
+    filePath: test?.filePath || undefined,
     message: message || undefined,
     start:
       stop !== undefined && duration !== undefined
         ? stop - duration
         : undefined,
     stop,
-    retries: test.retry,
+    retries: test?.retry,
     browser: browser
       ? [browser.name, browser.version].filter(Boolean).join(' ')
       : undefined,
-    device: target?.device?.model,
+    device: device?.model,
     attachments: [
       ...imageAttachments(entry),
       ...(attachments ?? []).map((a) => ({
@@ -245,12 +241,12 @@ const toCtrfTest = (entry: ManifestEntry): CtrfTest => {
         contentType: a.contentType,
       })),
     ],
-    extra: namespaced(compact({ ...visual, test, platform, target }), extra),
+    extra: namespaced(compact(visual), extra),
   });
 };
 
 const toCtrfEnvironment = (manifest: Manifest): CtrfEnvironment => {
-  const { ci, platform } = manifest;
+  const { ci, host } = manifest;
   const {
     repositoryName,
     repositoryUrl,
@@ -262,7 +258,7 @@ const toCtrfEnvironment = (manifest: Manifest): CtrfEnvironment => {
     buildUrl,
     ...rest
   } = ci ?? {};
-  const { osPlatform, osRelease, osVersion, ...platformRest } = platform;
+  const { os, ...hostRest } = host ?? {};
   return compact({
     repositoryName,
     repositoryUrl,
@@ -272,14 +268,14 @@ const toCtrfEnvironment = (manifest: Manifest): CtrfEnvironment => {
     buildName,
     buildNumber: integer(buildNumber),
     buildUrl,
-    osPlatform,
-    osRelease,
-    osVersion,
+    osPlatform: os?.name,
+    osRelease: os?.release,
+    osVersion: os?.version,
     extra: namespaced(
       compact({
         // `ci` is present exactly when the manifest was written on CI
         ci: ci ? compact({ ...rest, buildNumber }) : undefined,
-        platform: platformRest,
+        host: host ? hostRest : undefined,
       }),
       undefined,
     ),
@@ -295,13 +291,12 @@ export const toCtrf = (
   manifest: Manifest,
   opts: ToCtrfOptions = {},
 ): CtrfReport => {
-  const tests = manifest.entries.map(toCtrfTest);
+  const tests = manifest.entries.map((entry) => toCtrfTest(entry, manifest));
   const counts = { passed: 0, failed: 0 };
   for (const test of tests) counts[test.status as 'passed' | 'failed'] += 1;
   const start = epoch(manifest.createdAt) ?? 0;
   const stop = epoch(manifest.updatedAt) ?? start;
-  const { tool, summary, options, runner, upload, projectRoot, specVersion } =
-    manifest;
+  const { tool, summary, runner, target, projectDir, specVersion } = manifest;
   return compact({
     reportFormat: 'CTRF',
     specVersion: opts.ctrfSpecVersion ?? CTRF_SPEC_VERSION,
@@ -315,7 +310,7 @@ export const toCtrf = (
       tool: compact({
         name: tool.name,
         version: tool.version,
-        extra: tool.extra,
+        extra: namespaced(tool.config && { config: tool.config }, tool.extra),
       }),
       summary: {
         tests: tests.length,
@@ -331,7 +326,7 @@ export const toCtrf = (
       tests,
       environment: toCtrfEnvironment(manifest),
       extra: namespaced(
-        compact({ specVersion, projectRoot, options, runner, upload }),
+        compact({ specVersion, projectDir, runner, target }),
         manifest.extra,
       ),
     },
@@ -339,7 +334,11 @@ export const toCtrf = (
 };
 
 export type FromCtrfOptions = {
-  /** Needed for reports that were not made by `toCtrf` (they carry no `projectRoot`). */
+  /**
+   * The directory the manifest will be written into. Needed only for a report
+   * of another reporter that names files by absolute path: a manifest's paths
+   * are relative to its own directory.
+   */
   projectRoot?: string;
   /**
    * Also convert tests that carry no `extra.visualRegression`, from their
@@ -393,22 +392,48 @@ const roleOf = (attachment: CtrfAttachment): ImageRole | undefined => {
 const iso = (ms: number | undefined, fallback: string) =>
   ms === undefined ? fallback : new Date(ms).toISOString();
 
+/**
+ * The test of a report another reporter wrote, from CTRF's own fields.
+ */
+const foreignTest = (
+  test: CtrfTest,
+  relative: (p: string) => string | null,
+): ManifestEntry['test'] => {
+  const filePath = (test.filePath && relative(test.filePath)) || '';
+  const titlePath = test.suite ?? [];
+  if (!filePath && titlePath.length === 0) return undefined;
+  return compact({ filePath, titlePath, retry: test.retries });
+};
+
+const foreignTarget = (test: CtrfTest): ManifestTarget | undefined => {
+  if (!test.browser && !test.device) return undefined;
+  return {
+    ...(test.browser && { browser: { name: test.browser } }),
+    ...(test.device && { device: { model: test.device } }),
+  };
+};
+
 const fromCtrfTest = (
   test: CtrfTest,
   fallbackTime: string,
   lenient: boolean,
-  projectRoot: string,
+  projectRoot: string | undefined,
   warn: (message: string) => void,
 ): ManifestEntry | undefined => {
   const visual = visualOf(test.extra) as VisualExtra | undefined;
-  // reporters of other tools write absolute paths; a manifest's are project-relative
-  // and never leave the project, so a path outside it (`../x`) has no form here
+  // reporters of other tools write absolute paths; a manifest's are relative to its
+  // directory, and one outside it (`../x`) is not taken from a foreign report
   const relative = (p: string): string | null => {
     if (!path.isAbsolute(p)) return p;
+    if (projectRoot === undefined) {
+      throw new TypeError(
+        `CTRF test "${test.name}" names "${p}" by absolute path; pass \`projectRoot\`, the directory the manifest will be written into`,
+      );
+    }
     const rel = toProjectRelative(projectRoot, p);
     if (isSafeRelativePath(rel)) return rel;
     warn(
-      `CTRF test "${test.name}": "${p}" is outside the project root "${projectRoot}" and was left out`,
+      `CTRF test "${test.name}": "${p}" is outside the manifest's directory "${projectRoot}" and was left out`,
     );
     return null;
   };
@@ -480,11 +505,7 @@ const fromCtrfTest = (
   const extra = withoutNamespace(test.extra);
   return compact({
     name: test.name,
-    test: visual?.test ?? {
-      filePath: (test.filePath && relative(test.filePath)) || '',
-      titlePath: test.suite ?? [],
-      retry: test.retries ?? 0,
-    },
+    test: visual ? visual.test : foreignTest(test, relative),
     status,
     comparison: visual?.comparison ?? { diffRatio: 0 },
     images,
@@ -492,20 +513,13 @@ const fromCtrfTest = (
     baselineWritten: visual?.baselineWritten ?? false,
     recordedAt: visual?.recordedAt ?? iso(test.stop, fallbackTime),
     duration: test.duration > 0 ? test.duration : undefined,
-    platform:
-      visual?.platform ??
-      (test.browser
-        ? { osPlatform: '', browser: { name: test.browser } }
-        : undefined),
-    target: visual?.target,
+    target: visual ? visual.target : foreignTarget(test),
     variant: visual?.variant,
     subject: visual?.subject,
     extra: Object.keys(extra).length > 0 ? extra : undefined,
-    viewport: visual?.viewport,
-    options: visual?.options,
     renderer: visual?.renderer,
     hashes: Object.keys(hashes).length > 0 ? hashes : undefined,
-    message: test.message ?? '',
+    message: test.message,
   });
 };
 
@@ -531,23 +545,26 @@ const fromCtrfCi = (
   return { provider: null, ...fromEnvironment, ...ci } as ManifestCi;
 };
 
-const fromCtrfPlatform = (
+const fromCtrfHost = (
   environment: CtrfEnvironment | undefined,
-): ManifestPlatform => {
-  const extra = record(visualOf(environment?.extra)?.platform);
-  return compact({
-    osPlatform: environment?.osPlatform ?? '',
-    arch: typeof extra?.arch === 'string' ? extra.arch : '',
-    osRelease: environment?.osRelease,
-    osVersion: environment?.osVersion,
-  });
+): ManifestHost | undefined => {
+  // a report of another reporter may not say which machine ran the tests
+  if (environment?.osPlatform === undefined) return undefined;
+  return {
+    ...record(visualOf(environment.extra)?.host),
+    os: compact({
+      name: environment.osPlatform,
+      version: environment.osVersion,
+      release: environment.osRelease,
+    }),
+  };
 };
 
 /**
  * A CTRF report as a manifest. Reports made by `toCtrf` convert back without
  * loss (apart from entry order, which is re-sorted, and the summary, which is
  * recomputed); other CTRF reports convert their visual tests when `lenient`
- * is set and a `projectRoot` is given.
+ * is set.
  */
 export const fromCtrf = (
   report: CtrfReport,
@@ -565,14 +582,15 @@ export const fromCtrf = (
   }
   const { results } = report;
   const visual = visualOf(results.extra) ?? {};
-  const projectRoot =
-    (typeof visual.projectRoot === 'string' ? visual.projectRoot : undefined) ??
-    opts.projectRoot;
-  if (!projectRoot) {
-    throw new TypeError(
-      'The report carries no `extra.visualRegression.projectRoot`; pass `projectRoot`',
-    );
+  // a report `toCtrf` made carries the manifest's fields in that version's shape
+  const mismatch =
+    typeof visual.specVersion === 'string'
+      ? specVersionMismatch(visual.specVersion, MANIFEST_SPEC_VERSION)
+      : undefined;
+  if (mismatch) {
+    throw new TypeError(`Cannot convert the CTRF report: ${mismatch}`);
   }
+  const ownReport = visual.specVersion !== undefined;
   const { start, stop } = results.summary ?? {};
   const updatedAt = iso(stop, report.timestamp ?? now());
   const createdAt = iso(start, updatedAt);
@@ -580,15 +598,23 @@ export const fromCtrf = (
     opts.onWarning ?? ((message: string) => process.emitWarning(message));
   const entries = results.tests
     .map((test) =>
-      fromCtrfTest(test, updatedAt, opts.lenient ?? false, projectRoot, warn),
+      fromCtrfTest(
+        test,
+        updatedAt,
+        opts.lenient ?? false,
+        opts.projectRoot,
+        warn,
+      ),
     )
     .filter((entry): entry is ManifestEntry => entry !== undefined)
     .sort(compareEntries);
+  const toolExtra = withoutNamespace(results.tool?.extra);
   const tool: ManifestTool = results.tool
     ? compact({
         name: results.tool.name,
         version: results.tool.version,
-        extra: results.tool.extra as ManifestExtra | undefined,
+        config: record(visualOf(results.tool.extra)?.config),
+        extra: Object.keys(toolExtra).length > 0 ? toolExtra : undefined,
       })
     : DEFAULT_TOOL;
   const extra = withoutNamespace(results.extra);
@@ -597,15 +623,18 @@ export const fromCtrf = (
     specVersion: MANIFEST_SPEC_VERSION,
     createdAt,
     updatedAt,
-    projectRoot,
-    platform: fromCtrfPlatform(results.environment),
+    projectDir:
+      typeof visual.projectDir === 'string' ? visual.projectDir : undefined,
+    host: fromCtrfHost(results.environment),
     ci: fromCtrfCi(results.environment),
     tool,
-    options: record(visual.options) ?? {},
-    runner: (record(visual.runner) as Manifest['runner'] | undefined) ?? {
-      name: tool.name,
-    },
-    upload: visual.upload as Manifest['upload'] | undefined,
+    // in a report of another reporter, CTRF's `tool` is what ran the tests
+    runner:
+      (record(visual.runner) as ManifestRunner | undefined) ??
+      (ownReport
+        ? undefined
+        : compact({ name: tool.name, version: tool.version })),
+    target: record(visual.target) as ManifestTarget | undefined,
     summary: summarize(entries),
     entries,
     extra: Object.keys(extra).length > 0 ? extra : undefined,

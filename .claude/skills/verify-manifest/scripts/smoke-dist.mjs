@@ -5,6 +5,7 @@
 //   node smoke-dist.mjs <run-dir>     (<run-dir> from make-sample-run.mjs)
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
@@ -62,6 +63,51 @@ check('reader: rejects a broken manifest with issues', () => {
     (e) => e instanceof esm.ManifestParseError && e.issues.length > 0,
   );
 });
+check(
+  'reader: refuses another format version with one issue naming both',
+  () => {
+    // the shape of `1.0.0-beta.1`, which would fail on many fields if it were validated
+    const old = {
+      reportFormat: 'visual-regression-manifest',
+      specVersion: '1.0.0-beta.1',
+      platform: { osPlatform: 'linux', arch: 'x64' },
+      options: {},
+      entries: [],
+    };
+    const issues = esm.validateManifest(old);
+    assert.equal(issues.length, 1);
+    assert.equal(issues[0].path, 'specVersion');
+    assert.match(issues[0].message, /1\.0\.0-beta\.1/);
+    assert.ok(issues[0].message.includes(esm.MANIFEST_SPEC_VERSION));
+    assert.throws(
+      () =>
+        esm.parseManifest({ ...found[0].manifest, specVersion: '2.0.0' }, 'x'),
+      /2\.0\.0/,
+    );
+  },
+);
+check(
+  'target: an entry takes the run target and replaces what it states',
+  () => {
+    const m = found[0].manifest;
+    const own = m.entries.find((e) => e.target);
+    const plain = m.entries.find((e) => !e.target);
+    assert.ok(
+      own && plain,
+      'the sample needs an entry with and one without a target',
+    );
+    assert.deepEqual(esm.effectiveTarget(plain, m), m.target);
+    assert.deepEqual(esm.effectiveTarget(own, m), {
+      ...m.target,
+      ...own.target,
+    });
+    assert.notDeepEqual(
+      esm.effectiveTarget(own, m).viewport,
+      m.target.viewport,
+    );
+    assert.equal(plain.comparison.engine.name, 'pixelmatch');
+  },
+);
 check('merge: a later attempt wins, counts and needsHuman agree', () => {
   const m = found[0].manifest;
   const later = structuredClone(m);
@@ -107,6 +153,44 @@ check(
       back.entries.map((e) => [e.name, e.status]).sort(),
       paired.map((e) => [e.name, e.status]).sort(),
     );
+  },
+);
+check(
+  'paths: a run copied elsewhere reads its own images, and its manifest names no directory of this machine',
+  () => {
+    const copy = fs.mkdtempSync(path.join(os.tmpdir(), 'vr-moved-'));
+    try {
+      for (const name of fs.readdirSync(runDir)) {
+        if (name === 'allure-results' || name === 'cli-project') continue;
+        fs.cpSync(path.join(runDir, name), path.join(copy, name), {
+          recursive: true,
+        });
+      }
+      const file = path.join(copy, path.basename(found[0].file));
+      const text = fs.readFileSync(file, 'utf8');
+      assert.ok(!text.includes(runDir), 'the manifest names the run directory');
+      const json = JSON.parse(text);
+      assert.ok(!('projectRoot' in json) && !('workspace' in (json.ci ?? {})));
+      const moved = esm.readManifestFile(file);
+      assert.equal(esm.manifestDirOf(moved), copy);
+      const names = (manifest) =>
+        esm
+          .toAllureResults(manifest, { onWarning: () => {} })
+          .map((f) => `${f.name}:${f.content.length}`)
+          .sort();
+      assert.deepEqual(names(moved), names(found[0].manifest));
+      // parsed JSON does not say where its files are
+      assert.throws(() => esm.toAllureResults(json), /pass `projectRoot`/);
+      assert.deepEqual(
+        esm
+          .toAllureResults(json, { projectRoot: copy, onWarning: () => {} })
+          .map((f) => `${f.name}:${f.content.length}`)
+          .sort(),
+        names(moved),
+      );
+    } finally {
+      fs.rmSync(copy, { recursive: true, force: true });
+    }
   },
 );
 check('junit: toJUnit counts the entries that need a human as failures', () => {
@@ -157,6 +241,22 @@ check('cli: the built bin converts a project and refuses a bad tool', () => {
   const [{ manifest }] = cjs.readManifestFiles(project);
   assert.deepEqual(cjs.validateManifest(manifest), []);
   assert.equal(manifest.entries[0].status, 'passed');
+  // written into another folder, the paths are relative to that folder
+  const elsewhere = run('convert', 'lost-pixel', '-o', 'reports/run');
+  assert.equal(elsewhere.status, 0, elsewhere.stderr);
+  const [out] = cjs.readManifestFiles(path.join(project, 'reports'));
+  assert.equal(
+    out.manifest.entries[0].images.baseline.path,
+    '../../.lostpixel/baseline/home.png',
+  );
+  assert.ok(
+    fs.existsSync(
+      path.resolve(
+        path.dirname(out.file),
+        out.manifest.entries[0].images.baseline.path,
+      ),
+    ),
+  );
   const bad = run('convert', 'percy');
   assert.equal(bad.status, 1);
   assert.match(bad.stderr, /Unknown tool "percy"/);

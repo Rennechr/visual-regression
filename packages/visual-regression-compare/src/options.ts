@@ -23,7 +23,7 @@ export type CompareCliOptions = {
   manifest?: string;
   runner?: string;
   variant?: string;
-  platform?: string;
+  target?: string;
   report: string;
   concurrency?: number;
   failOn: ManifestStatus[];
@@ -76,8 +76,9 @@ compare options:
   --match <template>        baseline path from the screenshot path: {dir}, {name}, {path}
   --layout manifest         file naming (default: manifest)
   --manifest <path>         default: <actual-dir>/visual-regression-manifest.compare.json
-  --runner <name> --variant <id> --platform <os>[/<browser>]
-                            metadata recorded on every entry
+  --runner <name>           what ran the tests, recorded as the manifest's runner
+  --target <os>[/<browser>] what the screenshots show, recorded as the run's target
+  --variant <id>            recorded on every entry
   --report <list>           console, ctrf[:<file>], github-summary[:<file>] (default: console)
   --concurrency <n>         worker threads for decoding and comparing (default: CPU count)
   --config <file>           visual-regression.config.{json,mjs,js}, found in the working directory
@@ -87,7 +88,8 @@ approve options:
   --manifest <path>         a manifest to apply (repeatable; required)
   --all                     every entry that needs a human (the default without names)
   --test <file>             only entries of this test file
-  --repo-root <dir>         the repository the manifest's paths are applied to (default: the working directory)
+  --repo-root <dir>         a repository to apply the manifest's paths to, when the images are
+                            not where the manifest is (default: next to each manifest)
   --force                   approve although the baseline changed since the run
   --dry-run                 report what would be approved
 
@@ -154,7 +156,7 @@ export const parseCommand = (
         manifest: { type: 'string', multiple: true },
         runner: { type: 'string' },
         variant: { type: 'string' },
-        platform: { type: 'string' },
+        target: { type: 'string' },
         report: { type: 'string' },
         concurrency: { type: 'string' },
         config: { type: 'string' },
@@ -285,7 +287,7 @@ export const parseCommand = (
       manifest: manifests[0] ?? config.manifest,
       runner: (values.runner as string | undefined) ?? config.runner,
       variant: (values.variant as string | undefined) ?? config.variant,
-      platform: (values.platform as string | undefined) ?? config.platform,
+      target: (values.target as string | undefined) ?? config.target,
       report:
         (values.report as string | undefined) ?? config.report ?? 'console',
       concurrency:

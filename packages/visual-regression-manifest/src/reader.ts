@@ -1,13 +1,19 @@
 import fs from 'fs';
 import path from 'path';
 import schema from './schema.json';
-import { isManifestFileName } from './constants';
+import {
+  isManifestFileName,
+  MANIFEST_REPORT_FORMAT,
+  MANIFEST_SPEC_VERSION,
+} from './constants';
+import { rememberManifestDir } from './location';
 import type { Manifest } from './types';
 import {
   validateAgainst,
   type JsonSchema,
   type ValidationIssue,
 } from './validate';
+import { specVersionMismatch } from './version';
 
 /** The JSON Schema (draft 2020-12) of the manifest format, also shipped as `schema.json`. */
 export const manifestSchema: JsonSchema = schema;
@@ -28,9 +34,25 @@ export class ManifestParseError extends Error {
   }
 }
 
-/** Every way `json` deviates from the schema; empty for a valid manifest. */
-export const validateManifest = (json: unknown): ValidationIssue[] =>
-  validateAgainst(manifestSchema, json);
+const versionIssue = (json: unknown): ValidationIssue | undefined => {
+  if (!json || typeof json !== 'object') return undefined;
+  const { reportFormat, specVersion } = json as Record<string, unknown>;
+  if (reportFormat !== MANIFEST_REPORT_FORMAT) return undefined;
+  if (typeof specVersion !== 'string') return undefined;
+  const message = specVersionMismatch(specVersion, MANIFEST_SPEC_VERSION);
+  return message ? { path: 'specVersion', message } : undefined;
+};
+
+/**
+ * Every way `json` deviates from the schema; empty for a valid manifest. A
+ * manifest of a format version this package does not read (another major, or
+ * another pre-release) gets that one issue and no others: its shape is
+ * another version's, so checking its fields would only bury the reason.
+ */
+export const validateManifest = (json: unknown): ValidationIssue[] => {
+  const version = versionIssue(json);
+  return version ? [version] : validateAgainst(manifestSchema, json);
+};
 
 export const isManifest = (json: unknown): json is Manifest =>
   validateManifest(json).length === 0;
@@ -61,8 +83,16 @@ export const parseManifestJson = (
   return parseManifest(json, where);
 };
 
+/**
+ * Reads and checks a manifest file. The paths of a manifest are relative to
+ * the directory of its file, so the manifest is remembered together with that
+ * directory (`manifestDirOf`) for the code that reads the files it names.
+ */
 export const readManifestFile = (file: string): Manifest =>
-  parseManifestJson(fs.readFileSync(file, 'utf8'), file);
+  rememberManifestDir(
+    parseManifestJson(fs.readFileSync(file, 'utf8'), file),
+    path.dirname(file),
+  );
 
 export type FindManifestFilesOptions = {
   /** Directory names never descended into. */
